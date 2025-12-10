@@ -1,0 +1,414 @@
+---
+title: "Preliminary Analysis Report for `r params$project_id`"
+author: 
+  - Global Health Research Unit for the Genomic Surveillance of Antimicrobial Resistance
+  - Department of Pharmaceutical Microbiology, University of Ibadan, Ibadan, Nigeria.
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+output:
+  html_document: default
+  pdf_document: default
+  word_document: default
+params:
+  data_file: "demo_analysis_data.tsv"
+  species: !r c('Staphylococcus aureus')
+  id_col_num: 1
+  project_id: project1
+  report_files_dir: demo_data
+  lab_species_colname: Species
+  amr_data_dir_colname: amrfinder_output_dir
+  phylogeny_dir_colname: phylogeny_output_dir
+  tree_filename: aligned_pseudogenome.variants_only.treefile
+  distance_matrix_filename: snp_matrix.tsv
+  metadata_file_colname: metadata_file
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, include = TRUE, message = FALSE, warning = FALSE)
+library(tidyverse) # data manipulation
+library(magrittr)
+library(table1) # html tables
+library(scales) # round percentage
+library(ggplot2) # plots
+library(ggthemes) # plots formatting
+library(ape) # phylo trees
+# library(caret) # confussion matrix
+source("./project_report_functions.R") 
+bin_colours_yes_no <- c("#2959BC", "#BFBFBF") # same as the default in the function.change if needed
+```
+
+```{r loading data, include=FALSE}
+# Always check if these works
+data <- read_tsv(file = file.path(params$report_files_dir,params$data_file), col_types = cols(.default = "c"))
+metadata_file <- data[[params$metadata_file_colname]][1]
+metadata <- read_csv(file.path(params$report_files_dir,metadata_file), col_types = cols(.default = "c"))
+data %<>% mutate(
+  bactinspector_species_no_sero = str_to_sentence(gsub('_', ' ', species))) %>%
+  select(1:14,27,15:26)
+data %<>% left_join(metadata %>% distinct(id, .keep_all = T)) %>% 
+  filter(! is.na(SUBMISSION_ISOLATE_ID)) # remove any analysed data without a submission ID in metadata
+```
+
+<br/> 
+
+#### Submitter: &nbsp;&nbsp;&nbsp;&nbsp;`r data$Investigator[1]`
+#### Affiliation: &nbsp;&nbsp;&nbsp;&nbsp;`r data$'Collected by'[1]`
+#### Country: &nbsp;&nbsp;&nbsp;&nbsp;`r data$Country[1]`
+
+<br/><br/>
+
+```{r }
+# 
+# 
+# ## Introduction
+# 
+# Through the Fleming Fund-supported SEQAFRICA program, the Global Health Research Unit for the Genomic Surveillance of Antimicrobial Resistance at the University of Ibadan, Nigeria, provides genomic surveillance support for West African countries as part of a network that is centered at the Danish Technical University and includes Kilimanjaro Clinical Research Institute (KCRI), Tanzania and the National Institute For Communicable Diseases (NICD), South Africa.
+# 
+# <br/><br/> 
+# 
+# ## Objectives
+# 
+# Project objectives (SEQAFRICA)
+# 
+# <br/><br/>
+# 
+# ## Materials and Methods  
+# 
+# ### Sample receipt  
+# 
+# Details.  
+# 
+# ### Sample verification and antimicrobial susceptibility testing   
+# 
+# Details  
+# 
+# ### DNA extraction  
+# 
+# Protocols.  
+#  
+# ### Bioinformatics analyses  
+# 
+# Protocols.  
+# 
+# <br/><br/>
+# 
+# ## Results  
+```
+
+
+###	Sample summary and quality control  
+
+```{r QC reports and filtering, include=FALSE}
+# counts
+
+# failed - only count failures once. samples that fail twice will have the same SUBMISSION_ISOLATE_ID so get distinct 
+failed <- data %>% 
+  filter(result == "FAILURE") %>% 
+  distinct(SUBMISSION_ISOLATE_ID, .keep_all = T) %>% 
+  # Get real ID without the illumina _S[0-9]+ extension
+  # This stripped_ID would be the same for duplicates (sequenced multiple times)
+  mutate(stripped_id = gsub("_S[0-9]*", "", id)) 
+
+# passed
+non_failed <- data %>% 
+  filter( result != "FAILURE") %>% 
+  filter(! is.na(result)) %>% 
+  # Get real ID without the illumina _S[0-9]+ extension
+  # This stripped_ID would be the same for duplicates (sequenced multiple times)
+  mutate(stripped_id = gsub("_S[0-9]*", "", id))
+
+# Some samples may fail but pass on repeat. Remove samples that have a matching stripped_id in the passed df
+failed_never_passed <- failed %>% 
+  filter(! stripped_id %in% non_failed$stripped_id)
+
+# Now count true failed and non-failed
+failed_n <- failed_never_passed %>% 
+  nrow()
+non_failed_n <- non_failed %>% 
+  nrow()
+
+# total samples sequenced
+ns = failed_n + non_failed_n
+
+# contaminated
+contam <- failed_never_passed %>%  
+  filter(confindr.contam_status.check_result == "FAILURE") %>%
+  nrow()
+
+contam_p = contam*100/ns
+failed_p = failed_n*100/ns
+
+# filter out failures
+data %<>% filter(result != "FAILURE")
+
+# write out parsed metadata
+write.table(data %>% select(-c(2,3,6:12,14:27,29,39,40,53:55)), 
+            file.path(params$report_files_dir,paste0(params$project_id,"_parsed_metadata.csv")), 
+            na="", sep = ",", row.names=FALSE)
+
+# write out true failures
+write.table(failed_never_passed %>% select(-c(2,3,6:12,14:27,29,39,40,53:55)), 
+            file.path(params$report_files_dir, 'QC', paste0(params$project_id,"_failed_samples_metadata.csv")), 
+            na="", sep = ",", row.names=FALSE)
+```
+
+Of the isolates submitted as part of this project, a total of `r ns` isolates had corresponding metadata submitted and were sequenced. Of these, n=`r failed_n` (`r round(failed_p, 2)`%) failed pre- or post-assembly QC; n=`r contam` (`r round(contam_p, 2)`%) failed QC due to contamination. All `r failed_n` sequences that failed QC were excluded from downstream analyses.
+
+For the remaining `r non_failed_n` samples, a comparison of the reported species during submission versus the species identified by WGS is summarised in the table below.  
+
+```{r table reported sp, echo=FALSE}
+pos_lab_sp <- which(colnames(data) == params$lab_species_colname)
+colnames(data)[pos_lab_sp] <- "lab.species"
+
+label(data$bactinspector_species_no_sero) <- "WGS species"
+table1::table1(
+  ~ bactinspector_species_no_sero | lab.species, data = data, 
+  caption = "Submission species versus WGS identification"
+  )
+# if needed add: knitr::asis_output(table_code)
+```
+ 
+<br/><br/>
+
+### Subtyping  
+
+```{r ST data subset}
+# get only data with ST results
+data_for_st <- data %>% 
+  filter(ST != "NA") %>% 
+  filter(!is.na(ST)) %>% 
+  filter(ST != "ND")
+
+# check species with ST data
+st_species <- unique(data_for_st$bactinspector_species_no_sero)
+```
+
+We predicted the MLSTs for the species that passed QC, and species for which an MLST scheme is available (*`r st_species`*). 
+
+```{r ST distribution tables, results='asis'}
+
+for (i in c(1:length(st_species))){
+  data_st_filtered <- data_for_st %>% 
+    filter(bactinspector_species_no_sero == st_species[i]) %>%
+    mutate(ST = replace(ST, ST=="Novel*", "Novel"))
+  print(table1::table1(~ ST | bactinspector_species_no_sero, 
+                       data = data_st_filtered, 
+                       caption = paste0("MLST distribution of *",st_species[i],"*"))
+  )
+  cat('<br/>') # needed (along with the r chunk opt "result='asis'") to display multiple tables in a for loop
+  # count STs and report most frequent (top 3)
+  st_count <- data_st_filtered %>% count(ST, sort=T)
+  if (nrow(st_count) > 3) {
+      cat(paste0("Among *", st_species[i], 
+                 "*, the top three most common sequence types were ",
+                 paste0("ST",st_count$ST[1], " (n=",st_count$n[1],"), "),
+                 paste0("ST",st_count$ST[2], " (n=",st_count$n[2],"), "),
+                 " and ",
+                 paste0("ST",st_count$ST[3], " (n=",st_count$n[3],").")
+                 ))
+  }
+  cat('\n\n')
+}
+```
+
+<br/><br/>
+
+```{r serotype data subset}
+# get only data with ST results
+data_for_serotype <- data %>% 
+  filter(serotype != "NA") %>% 
+  filter(!is.na(serotype)) %>% 
+  filter(serotype != "ND")
+
+# check species with serotype data
+serotype_species <- unique(data_for_serotype$bactinspector_species_no_sero)
+
+```
+
+
+```{r serotype distribution tables, results='asis'}
+if (length(serotype_species) > 0 ) {
+  
+  for (i in c(1:length(serotype_species))){
+    cat('\n\n')
+    cat(glue::glue("We also predicted the serotypes for *{serotype_species[i]}*"))
+    cat('\n\n')
+    data_serotype_filtered <- data_for_serotype %>% 
+      filter(bactinspector_species_no_sero == serotype_species[i]) 
+    print(table1::table1(~ serotype | bactinspector_species_no_sero, 
+                         data = data_serotype_filtered, 
+                         caption = paste0("Serotype distribution of *",serotype_species[i],"*"))
+    )
+    cat('<br/>') # needed (along with the r chunk opt "result='asis'") to display multiple tables in a for loop
+    # count STs and report most frequent (top 3)
+    serotype_count <- data_serotype_filtered %>% count(serotype, sort=T)
+    if (nrow(serotype_count) > 3) {
+        cat(glue::glue(
+          "Among *{serotype_species[i]}*, the top three most common serotypes were
+          {serotype_count$serotype[1]} (n={serotype_count$n[1]}),
+          {serotype_count$serotype[2]} (n={serotype_count$n[2]}), and
+          {serotype_count$serotype[3]} (n={serotype_count$n[3]})")
+        )
+    }
+    cat('\n\n')
+  }
+}
+```
+
+<br/><br/>
+
+### Antimicrobial resistance prediction
+
+```{r get amr data, fig.align='centre', fig.height=6, results='asis'}
+# get only data with amr results
+data_for_amr <- data %>% 
+  filter(!!rlang::sym(params$amr_data_dir_colname) != "NA") %>% 
+  filter(!is.na(!!rlang::sym(params$amr_data_dir_colname)))
+# check species with amr data
+amr_species <- unique(data_for_amr$bactinspector_species_no_sero)
+```
+
+Antimicrobial resistance prediction was conducted for **`r length(amr_species)`** species (*`r amr_species`*) using amrfinderplus to detect genes and gene mutations that confer resistance to the various antimicrobial classes. The results are presented as figures (for species with ≥3 isolates) or tables below.
+
+
+```{r plot amr results, fig.align='centre', fig.height=6, fig.width=8, results='asis'}
+
+for (i in c(1:length(amr_species))){
+  amr_species_data <- data %>% 
+    filter(bactinspector_species_no_sero == amr_species[i])
+     
+  amrfinder_output_dir <- paste0(
+    params$report_files_dir,"/", 
+    amr_species_data[[params$amr_data_dir_colname]][1]
+    )
+  # print(amrfinder_output_dir)
+  amr_data <- parse_amrfinderplus_data(amrfinder_output_dir)
+  # print(amrfinderplus_data)
+  # Summarise the data by class and by gene
+  summarised_amr_data_lst <- summarise_long_amr_data(amr_data)
+  wide_annotated_acquired_amr_data_by_gene <-  summarised_amr_data_lst$wide_annotated_acquired_amr_data_by_gene
+  wide_annotated_acquired_amr_data_by_class <-  summarised_amr_data_lst$wide_annotated_acquired_amr_data_by_class
+  # Make yes/no formats
+  wide_annotated_acquired_amr_data_by_class_yes_no <-
+    convert_wide_data_to_presence_absence(wide_annotated_acquired_amr_data_by_class) 
+  wide_annotated_acquired_amr_data_by_gene_yes_no <- 
+    convert_wide_data_to_presence_absence(wide_annotated_acquired_amr_data_by_gene)
+  # save variables for amr data for species
+  assign(paste(sep = "_", gsub(' ', '_', amr_species[i]), "amr_class_data"),
+         as.data.frame(wide_annotated_acquired_amr_data_by_class_yes_no))
+  assign(paste(sep = "_", gsub(' ', '_', amr_species[i]), "amr_gene_data"),
+         as.data.frame(wide_annotated_acquired_amr_data_by_gene_yes_no))
+  # Plot classes or return table if samples <3
+  if (nrow(wide_annotated_acquired_amr_data_by_class) >= 3) {
+    amr_classes_plot <- plot_amr_classes_by_top_n_genes_for_report(wide_annotated_acquired_amr_data_by_class, 
+                            plot_title = paste0("AMR determinants detected in *",amr_species[i],"*"), top_n_genes = 2)
+    print(amr_classes_plot)
+    
+  } else if (nrow(wide_annotated_acquired_amr_data_by_class) > 0) {
+    print(knitr::kable(wide_annotated_acquired_amr_data_by_class, 
+                 caption = paste0("AMR determinants detected in *",amr_species[i],"*"), 
+                 format = "pipe", align = 'l'))
+  }
+  cat('<br/><br/>') # needed (along with the r chunk opt "result='asis'") to display multiple tables in a for loop
+  cat('\n\n\n\n\n')
+}
+```
+
+<br/><br/>
+
+### Phylogenetic analysis
+
+```{r get snp data}
+# get only data with amr results
+data_for_snp <- data %>% 
+  filter(!!rlang::sym(params$phylogeny_dir_colname) != "NA") %>% 
+  filter(!is.na(!!rlang::sym(params$phylogeny_dir_colname)))
+
+# check species with snp data
+snp_species <- unique(data_for_snp$bactinspector_species_no_sero)
+```
+
+We constructed species-specific phylogenetic trees for species with ≥4 sequences (*`r snp_species`*) to understand the phylogenetic relationship and diversity of the strains. To provide epidemiological context, the phylogenies were visualised alongside associated metadata and other analysis results using [microreact](https://microreact.org).  
+
+For each analysed species, microreact projects have been created and can be accessed using the link(s) below.
+
+<br/>
+
+```{r make microreact project, results='asis'}
+
+for (i in c(1:length(snp_species))){
+  snp_species_data <- data_for_snp %>% 
+    filter(bactinspector_species_no_sero == snp_species[i])
+  phylogeny_output_dir <- paste0(params$report_files_dir,"/", snp_species_data[[params$phylogeny_dir_colname]][1])
+  # read snp tree
+  tree_file_location <- file.path(phylogeny_output_dir,params$tree_filename)
+  my_tree <- read.tree(file=tree_file_location)
+  # Get isolate IDs from tree to filter metadata based on tree
+  isolate_ids <- data.frame(id=as.character(my_tree$tip.label)) # Get all ids based on tree file
+  # Get and colour AMR data for microreact
+  amr_class_data_for_microreact <- get(paste0(
+    gsub(' ','_',snp_species[i]), "_amr_class_data")) %>% 
+    mutate(across(setdiff(colnames(.), c("id")), 
+                  ~replace(., is.na(.), "no")))
+  amr_class_data_for_microreact <- add_colours_for_microreact(
+    amr_class_data_for_microreact, "#ce5a57", "#BFBFBF")
+  
+  amr_gene_data_for_microreact <- get(paste0(
+    gsub(' ','_',snp_species[i]), "_amr_gene_data")) %>% 
+    mutate(across(setdiff(colnames(.), c("id")), 
+                  ~replace(., is.na(.), "no")))
+  amr_gene_data_for_microreact <- add_colours_for_microreact(
+    amr_gene_data_for_microreact, bin_colours_yes_no[1], bin_colours_yes_no[2])
+  # Combine all data for microreact
+  data_for_microreact <- isolate_ids %>% 
+    left_join(snp_species_data %>% select(-c(2,3,6:12,14:27,29,39,40,53:55))) %>% 
+    left_join(amr_class_data_for_microreact) %>% 
+    left_join(amr_gene_data_for_microreact) %>% 
+    select(-c(bactinspector.species.metric_value))
+  # save files for use in microreact 
+  snp_metadata_file_location <-
+    file.path(params$report_files_dir,
+              snp_species_data[[params$phylogeny_dir_colname]][1],
+              paste(gsub(' ','_',snp_species[i]),
+                    "microreact_metadata.csv", sep = '_')
+              )
+  write.table(data_for_microreact, 
+              snp_metadata_file_location, 
+              na="", sep = ",", row.names=FALSE)
+  microreact_url <- make_microreact_with_r(
+    access_token = Sys.getenv("GHRU_MICROREACT_API_KEY"), # ghruserver@gmail.com microreact account
+    metadata_file = snp_metadata_file_location,
+    newick_tree_file = tree_file_location,
+    project_name = paste0(
+      "GHRU-", params$project_id, "-", gsub(' ','-',snp_species[i]))
+  )
+  print(microreact_url)
+  cat('\n')
+  
+}
+```
+
+
+<br/><br/> 
+
+## Acknowledgements
+
+
+
+<br/> 
+
+<img src="images/fleming_fund_logo.jpg" height="110">
+<img src="images/UI_logo.png" height="110">
+<img src="images/seqafrica-logo.png" height="110">
+
+<br/><br/> 
+
+
+### Contact information
+
+**Address:** Department of Pharmaceutical Microbiology, Faculty of Pharmacy, University of Ibadan, Ibadan, Nigeria
+
+**Email:** <nigeriaghru@gmail.com>
+
+
+
+
